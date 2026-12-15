@@ -72,6 +72,9 @@ class Ip(Tool):
             r"(.*(?:\s+inet (?P<ip_addr>[\d.]+)\/(?P<subnet_mask>\d+).*\n))?"
         )
     )
+    __global_ipv6_address_pattern = re.compile(
+        r"\s+inet6\s+(?P<ip_addr>[0-9a-fA-F:]+)/\d+\s+scope\s+global"
+    )
     # capturing from ip route show
     # ex:
     #    default via 10.57.0.1 dev eth0 proto dhcp src 10.57.0.4 metric 100
@@ -171,16 +174,18 @@ class Ip(Tool):
             "subnet_mask": matched.group("subnet_mask"),
         }
 
-    def is_device_up(self, nic_name: str) -> bool:
-        device_info = self.node.execute(
+    def is_device_up(self, nic_name: str, timeout: int = 600) -> bool:
+        result = self.node.execute(
             f"ip -br link show {nic_name}",
             shell=True,
             sudo=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 f"ip show could not get info for device {nic_name}"
             ),
-        ).stdout
+        )
+        device_info = result.stdout
         matched = self.__ip_br_show_regex.match(device_info)
         assert matched is not None, f"Could not parse result: {device_info}"
         return matched.group("status") == "UP"
@@ -470,6 +475,16 @@ class Ip(Tool):
         assert "ip_addr" in matched, f"not find ip address for nic {nic_name}"
         return matched["ip_addr"]
 
+    def get_global_ipv6_address(self, nic_name: str) -> str:
+        result = self.run(
+            f"-6 addr show dev {nic_name} scope global",
+            force_run=True,
+            sudo=True,
+        )
+        matched = self.__global_ipv6_address_pattern.search(result.stdout)
+        assert matched, f"not find global IPv6 address for nic {nic_name}"
+        return matched.group("ip_addr")
+
     def get_subnet_address(self, nic_name: str) -> str:
         """
         Get the subnet address of a nic from 'ip'.
@@ -610,16 +625,18 @@ class Ip(Tool):
             self._log.debug(f"found routes: {log_routes}")
         return len(found_routes) > 0
 
-    def get_detail(self, interface: str, attribute: str) -> str:
-        details = self.run(
+    def get_detail(self, interface: str, attribute: str, timeout: int = 600) -> str:
+        result = self.run(
             f"-d link show {interface}",
             shell=True,
             force_run=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 "Could not fetch interface details with 'ip -d link show'"
             ),
-        ).stdout
+        )
+        details = result.stdout
 
         groups = find_group_in_lines(
             details, self.__ip_detail_show_regex, single_line=False
@@ -709,6 +726,11 @@ class IpFreebsd(Ip):
     __ip_address_pattern = re.compile(
         r"inet\s+(?P<ip_addr>(?:[0-9]{1,3}\.){3}[0-9]{1,3})"
     )
+    __ipv6_address_pattern = re.compile(
+        r"^\s+inet6\s+(?P<ip_addr>[0-9a-fA-F:]+)(?:%\S+)?"
+        r"\s+prefixlen\s+\d+\b(?P<flags>[^\n]*)",
+        re.MULTILINE,
+    )
 
     @property
     def command(self) -> str:
@@ -744,6 +766,33 @@ class IpFreebsd(Ip):
         matched = find_patterns_in_lines(output, [self.__ip_address_pattern])
         assert_that(matched[0]).described_as("could not find ip address").is_length(1)
         return str(matched[0][0])
+
+    def get_global_ipv6_address(self, nic_name: str) -> str:
+        """Return a usable unicast IPv6 address outside host and link scopes."""
+        output = self.run(
+            f"{nic_name} inet6",
+            force_run=True,
+            sudo=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not get IPv6 addresses for nic {nic_name}"
+            ),
+        ).stdout
+        for matched in self.__ipv6_address_pattern.finditer(output):
+            address = ipaddress.IPv6Address(matched["ip_addr"])
+            if (
+                address.is_link_local
+                or address.is_loopback
+                or address.is_multicast
+                or address.is_unspecified
+                or address.is_site_local
+                or {"tentative", "duplicated", "detached"}.intersection(
+                    matched["flags"].split()
+                )
+            ):
+                continue
+            return matched["ip_addr"]
+        raise LisaException(f"not find global IPv6 address for nic {nic_name}")
 
     def down(self, nic_name: str, persist: bool = False) -> None:
         self.run(
